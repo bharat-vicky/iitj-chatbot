@@ -40,8 +40,34 @@ logger = logging.getLogger(__name__)
 
 # ── Config ─────────────────────────────────────────────────────────
 def _resolve(path: str) -> str:
-    """Strip leading ../ so paths work from both project root and backend/."""
-    return path[3:] if path.startswith("../") else path
+    """
+    Resolve index path so it works whether uvicorn is run from
+    the project root OR from the backend/ subfolder.
+    Tries multiple locations and returns the first that exists.
+    """
+    import os as _os
+    # Strip leading ../
+    if path.startswith("../"):
+        path = path[3:]
+
+    # 1. Try as-is (relative to cwd)
+    if _os.path.exists(path):
+        return path
+
+    # 2. Try relative to this file's directory (backend/)
+    backend_dir = _os.path.dirname(_os.path.abspath(__file__))
+    from_backend = _os.path.join(backend_dir, path)
+    if _os.path.exists(from_backend):
+        return from_backend
+
+    # 3. Try one level up (project root)
+    project_root = _os.path.dirname(backend_dir)
+    from_root = _os.path.join(project_root, path)
+    if _os.path.exists(from_root):
+        return from_root
+
+    # Return original — will produce a clear "not found" warning
+    return path
 
 INDEX_FILE        = _resolve(os.getenv("INDEX_FILE", "data/processed/iitj_index.json"))
 TOP_K_NODES       = int(os.getenv("TOP_K_NODES", "6"))        # nodes sent to Gemini
@@ -68,6 +94,75 @@ class RAGResult:
     sources:  List[FlatNode] = field(default_factory=list)
     confidence: float = 0.0
     detected_language: str = "en"
+
+
+# ══════════════════════════════════════════════════════════════════
+#  Off-topic guard — blocks non-IIT Jammu queries
+# ══════════════════════════════════════════════════════════════════
+
+_IITJ_SIGNALS = {
+    "iit","jammu","iitj","admission","btech","b.tech","mtech","m.tech",
+    "phd","ph.d","msc","fee","fees","hostel","mess","placement","scholarship",
+    "gate","jee","josaa","faculty","professor","director","campus","research",
+    "department","programme","program","course","syllabus","cutoff","rank",
+    "cse","ee","me","ce","che","hss","library","medical","sports","jagti",
+    "stipend","fellowship","pmrf","mcm","nirf","tnp","internship","lpa","ctc",
+    "nagrota","paloura","academic","semester","elective","convocation","alumni",
+}
+
+_OFF_TOPIC_SIGNALS = [
+    # Coding / programming tasks
+    "write a python", "write a java", "write a c++", "write a code",
+    "write code for", "write a program", "write a function", "write a script",
+    "code for", "program for", "implement a", "implement the",
+    "debug this", "fix this code", "fix my code", "explain this code",
+    "python code", "java code", "c++ code", "javascript code", "html code",
+    "sql query", "binary search", "linear search", "bubble sort", "merge sort",
+    "quick sort", "linked list", "stack implementation", "queue implementation",
+    "tree traversal", "tic tac", "snake game", "chess game", "sudoku",
+    "calculator app", "fibonacci", "sorting algorithm", "searching algorithm",
+    "data structure", "recursion example", "machine learning code",
+    "neural network", "deep learning code",
+    # General knowledge outside IITJ
+    "recipe for", "how to cook", "best movie", "song lyrics",
+    "cricket score", "ipl score", "football score", "match score",
+    "stock price", "bitcoin", "cryptocurrency", "share price",
+    "weather today", "weather in", "news today", "latest news",
+    "capital of", "president of", "prime minister of",
+    "translate to", "meaning of word", "synonym of", "antonym of",
+    # Personal / entertainment
+    "love poem", "write a poem", "write an essay", "write a story",
+    "tell me a joke", "tell a joke", "funny joke", "make me laugh",
+    "horoscope", "astrology", "plan my trip", "hotel in", "restaurant near",
+]
+
+
+def _is_off_topic(query: str) -> bool:
+    """
+    Returns True if query is clearly unrelated to IIT Jammu.
+    Step 1: If any IIT Jammu signal word present → always on-topic.
+    Step 2: If matches off-topic pattern AND no IITJ signal → off-topic.
+    """
+    import re as _re
+    q = query.lower().strip()
+    words = set(_re.findall(r"\b\w+\b", q))
+
+    # Step 1: Strong IITJ signals → always answer
+    if words & _IITJ_SIGNALS:
+        return False
+    if any(sig in q for sig in ["iit jammu", "iit j", "iitjammu", "jagti", "nagrota"]):
+        return False
+
+    # Step 2: Check off-topic patterns
+    for pattern in _OFF_TOPIC_SIGNALS:
+        if pattern in q:
+            return True
+
+    # Short queries without IITJ context → be generous
+    if len(q.split()) <= 4:
+        return False
+
+    return False
 
 
 class IITJKnowledgeTree:
@@ -207,6 +302,27 @@ class VectorlessRAGEngine:
                     "  cd scraper && python indexer.py\n"
                     "Then restart the backend."
                 ),
+                confidence=0.0,
+                detected_language=target_language,
+            )
+
+        # ── Guard: off-topic queries ──────────────────────────────
+        if _is_off_topic(query):
+            lang_map = {
+                "hi": "मैं केवल IIT Jammu से संबंधित प्रश्नों का उत्तर दे सकता हूँ। कृपया IIT Jammu के बारे में पूछें।",
+                "de": "Ich kann nur Fragen zu IIT Jammu beantworten. Bitte fragen Sie über IIT Jammu.",
+                "fr": "Je ne peux répondre qu'aux questions concernant IIT Jammu.",
+                "es": "Solo puedo responder preguntas sobre IIT Jammu.",
+            }
+            off_msg = lang_map.get(
+                target_language,
+                "I can only answer questions related to IIT Jammu — admissions, fees, programs, "
+                "faculty, research, campus, placements, and other institute-related topics. "
+                "Please ask me something about IIT Jammu!"
+            )
+            return RAGResult(
+                answer=off_msg,
+                sources=[],
                 confidence=0.0,
                 detected_language=target_language,
             )

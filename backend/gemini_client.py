@@ -1,197 +1,221 @@
 """
-gemini_client.py — Google Gemini API wrapper (Fixed)
+gemini_client.py  —  Local LLM client using Ollama + Llama 3.2 3B
+==================================================================
+Drop-in replacement — same class/function names so nothing else changes.
 
-ROOT CAUSE OF ORIGINAL ERROR:
-  The old SDK (google-generativeai==0.7.x) does NOT support gemini-2.5-flash.
-  That model requires the NEW SDK: google-genai>=1.0.0
+SETUP:
+  1. Install Ollama: https://ollama.com/download/windows
+  2. Pull model:     ollama pull llama3.2:3b
+  3. Set in .env:    LLM_MODEL=llama3.2:3b
 
-  The old SDK silently failed or raised an opaque exception that was swallowed
-  by rag_engine.py's broad except → returning the generic error message.
-
-WHAT THIS FILE DOES:
-  - Uses the new google-genai SDK (google.genai)
-  - Supports ALL current Gemini models (1.5-flash, 2.0-flash, 2.5-flash, etc.)
-  - Runs Gemini calls in a thread executor (SDK is synchronous, FastAPI is async)
-  - Surfaces real errors with full messages so they're visible in logs
-  - Falls back gracefully on transient errors (rate limits, timeouts)
-
-Install: pip install google-genai>=1.0.0
+No API key. No rate limits. No internet. Runs on your RTX 2050.
 """
 import os
+import re
 import json
 import asyncio
 import logging
-import re
+import httpx
 from typing import Optional
 from dotenv import load_dotenv
 
 load_dotenv()
 logger = logging.getLogger(__name__)
 
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+LLM_MODEL       = os.getenv("LLM_MODEL", "llama3.2:3b")
+LLM_TIMEOUT     = int(os.getenv("LLM_TIMEOUT", "60"))
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.2"))
 
-def _load_client():
-    """Import and configure the new google-genai SDK client."""
-    try:
-        from google import genai
-        from google.genai import types
-        return genai, types
-    except ImportError:
-        raise ImportError(
-            "google-genai package not found.\n"
-            "Run: pip install google-genai>=1.0.0\n"
-            "(The OLD package 'google-generativeai' does NOT support gemini-2.5-flash)"
-        )
+# ── Coding detection signals ────────────────────────────────────
+CODE_SIGNALS = [
+    "write a program", "write a code", "write code", "write a function",
+    "write a script", "implement", "bubble sort", "binary search", "merge sort",
+    "fibonacci", "linked list", "stack", "queue", "algorithm", "data structure",
+]
 
 
 class GeminiClient:
     """
-    Async-compatible wrapper around the new google-genai SDK.
-
-    Supported models (set GEMINI_MODEL in .env):
-      gemini-2.5-flash   ← recommended, latest, generous free tier
-      gemini-2.0-flash   ← fast, very capable
-      gemini-1.5-flash   ← stable, well-tested
-      gemini-1.5-pro     ← highest quality, lower rate limits
+    Ollama-backed LLM client.
+    Named GeminiClient so rag_engine.py needs zero changes.
     """
 
     def __init__(self):
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if not api_key:
-            raise ValueError(
-                "GEMINI_API_KEY is not set. "
-                "Get a free key at https://aistudio.google.com/apikey "
-                "and add it to your .env file."
-            )
+        self.base_url = OLLAMA_BASE_URL.rstrip("/")
+        self.model    = LLM_MODEL
+        self._verify_connection()
+        logger.info(f"OllamaClient ready — model: {self.model} @ {self.base_url}")
 
-        genai, types = _load_client()
-        self._types = types
-
-        self._client = genai.Client(api_key=api_key)
-        self.model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-
-        logger.info(f"GeminiClient ready — model: {self.model_name}")
-
-    def _sync_generate(self, prompt: str, system_instruction: Optional[str] = None) -> str:
-        """
-        Synchronous generation call (runs inside thread executor).
-        Uses the new google-genai SDK's generate_content API.
-        """
-        types = self._types
-
-        config_kwargs = {
-            "temperature": 0.2,
-            "max_output_tokens": 1024,
-        }
-        if system_instruction:
-            config_kwargs["system_instruction"] = system_instruction
-
-        config = types.GenerateContentConfig(**config_kwargs)
-
-        response = self._client.models.generate_content(
-            model=self.model_name,
-            contents=prompt,
-            config=config,
-        )
-
-        # Extract text safely
-        if response.candidates:
-            candidate = response.candidates[0]
-            if candidate.content and candidate.content.parts:
-                return "".join(
-                    part.text for part in candidate.content.parts
-                    if hasattr(part, "text")
-                ).strip()
-
-        # Fallback: try .text attribute
-        if hasattr(response, "text") and response.text:
-            return response.text.strip()
-
-        raise RuntimeError(
-            f"Gemini returned empty response. "
-            f"finish_reason={response.candidates[0].finish_reason if response.candidates else 'no_candidates'}"
-        )
+    def _verify_connection(self):
+        import urllib.request
+        try:
+            with urllib.request.urlopen(f"{self.base_url}/api/tags", timeout=3) as r:
+                data = json.loads(r.read())
+                available = [m["name"] for m in data.get("models", [])]
+                if not any(self.model in m for m in available):
+                    logger.warning(
+                        f"Model '{self.model}' not found. "
+                        f"Available: {available}. "
+                        f"Run: ollama pull {self.model}"
+                    )
+                else:
+                    logger.info(f"Model '{self.model}' confirmed available in Ollama")
+        except Exception as e:
+            logger.warning(f"Cannot reach Ollama at {self.base_url}: {e}")
 
     async def generate(self, prompt: str, system_instruction: Optional[str] = None) -> str:
-        """Async wrapper — runs sync SDK call in thread executor."""
-        loop = asyncio.get_event_loop()
-        try:
-            text = await loop.run_in_executor(
-                None,
-                lambda: self._sync_generate(prompt, system_instruction)
-            )
-            return text
-        except Exception as e:
-            # Log the REAL error so it appears in backend logs
-            logger.error(f"Gemini generate() error [{type(e).__name__}]: {e}")
-            raise RuntimeError(f"Gemini call failed: {type(e).__name__}: {e}") from e
+        messages = []
+        if system_instruction:
+            messages.append({"role": "system", "content": system_instruction})
+        messages.append({"role": "user", "content": prompt})
+
+        payload = {
+            "model":    self.model,
+            "messages": messages,
+            "stream":   False,
+            "options":  {
+                "temperature": LLM_TEMPERATURE,
+                "num_predict": 1024,
+                "num_ctx":     4096,
+            },
+        }
+
+        async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
+            try:
+                response = await client.post(f"{self.base_url}/api/chat", json=payload)
+                response.raise_for_status()
+                data = response.json()
+                text = data.get("message", {}).get("content", "").strip()
+                if not text:
+                    raise RuntimeError(f"Ollama returned empty response: {data}")
+                return text
+            except httpx.ConnectError:
+                raise RuntimeError(
+                    f"Cannot connect to Ollama at {self.base_url}. "
+                    "Make sure Ollama is running."
+                )
+            except httpx.TimeoutException:
+                raise RuntimeError(
+                    f"Ollama timed out after {LLM_TIMEOUT}s. "
+                    "Try increasing LLM_TIMEOUT in .env"
+                )
+            except Exception as e:
+                logger.error(f"Ollama error: {type(e).__name__}: {e}")
+                raise RuntimeError(f"Ollama call failed: {type(e).__name__}: {e}") from e
 
     async def navigate_tree(self, query: str, node_context: str, children_list: str) -> dict:
-        """
-        Ask Gemini which child node to navigate into (core VectorlessRAG step).
-        Returns: {"action": "drill"|"answer", "target": str, "confidence": float}
-        """
         prompt = (
-            f"You are a navigation assistant for an IIT Jammu knowledge base.\n\n"
+            f"You are helping navigate an IIT Jammu knowledge base.\n\n"
             f"USER QUERY: {query}\n\n"
-            f"CURRENT SECTION CONTENT:\n{node_context}\n\n"
-            f"AVAILABLE CHILD SECTIONS:\n{children_list}\n\n"
-            f"Decide:\n"
-            f'1. If the answer is fully present in CURRENT SECTION CONTENT → action="answer"\n'
-            f'2. If a child section is more relevant → action="drill", target=child title\n\n'
-            f"Reply ONLY with valid JSON (no markdown fences):\n"
-            f'{{"action":"answer or drill","target":"answer text or child title",'
-            f'"confidence":0.0_to_1.0,"reason":"one sentence"}}'
+            f"CURRENT SECTION:\n{node_context}\n\n"
+            f"AVAILABLE SUBSECTIONS:\n{children_list}\n\n"
+            f"Reply ONLY with valid JSON (no markdown):\n"
+            f'{{"action":"answer or drill","target":"answer or subsection title",'
+            f'"confidence":0.0_to_1.0,"reason":"one line"}}'
         )
-
         try:
             raw = await self.generate(prompt)
-            # Strip ```json ... ``` fences if Gemini adds them anyway
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.MULTILINE)
+            match = re.search(r"\{[^}]+\}", raw, re.DOTALL)
+            if match:
+                return json.loads(match.group(0))
             return json.loads(raw)
-        except json.JSONDecodeError:
-            logger.warning(f"navigate_tree: JSON parse failed, using fallback. Raw: {raw[:200]}")
-            return {"action": "answer", "target": raw, "confidence": 0.5, "reason": "parse-fallback"}
         except Exception as e:
-            logger.error(f"navigate_tree error: {e}")
-            return {"action": "answer", "target": "", "confidence": 0.3, "reason": f"error: {e}"}
+            logger.warning(f"navigate_tree parse failed ({e}). Raw: {raw[:150]}")
+            return {"action": "answer", "target": raw, "confidence": 0.5, "reason": "parse-fallback"}
 
     async def formulate_answer(self, query: str, context: str, target_language: str = "en") -> str:
-        """Generate a final answer from retrieved context in the user's language."""
+        # ── GUARD: Detect coding requests (catches "In IIT Jammu, write..." framing) ────────
+        # Check coding signals FIRST — IIT Jammu framing should not bypass this
+        is_coding_request = any(sig in query.lower() for sig in CODE_SIGNALS)
+        
+        if is_coding_request:
+            logger.warning(f"Coding request detected (attempted bypass): {query[:100]}")
+            return "I'm the IIT Jammu Assistant and can only answer questions about IIT Jammu. I cannot help with coding or programming tasks. Please ask me about admissions, fees, programs, placements, or campus life!"
+        
+        # ── Language detection and topic-aware prompting ────────────────────────────
+        
         lang_map = {
-            "hi": "Hindi", "ur": "Urdu",    "ks": "Kashmiri", "pa": "Punjabi",
-            "ta": "Tamil",  "te": "Telugu",  "bn": "Bengali",  "mr": "Marathi",
-            "gu": "Gujarati","kn": "Kannada","ml": "Malayalam","ar": "Arabic",
-            "zh-cn": "Chinese (Simplified)", "fr": "French",   "de": "German",
+            "hi": "Hindi",
+            "de": "German",
+            "fr": "French",
+            "it": "Italian",
+            "pt": "Portuguese",
+            "es": "Spanish",
+            "th": "Thai",
         }
         lang_name = lang_map.get(target_language, "")
-        lang_instr = f"IMPORTANT: Your ENTIRE response must be in {lang_name}. " if lang_name else ""
+        lang_instr = (
+            f"IMPORTANT: Your entire response MUST be written in {lang_name}. "
+            f"Do not use English except for proper nouns like 'IIT Jammu', 'B.Tech', 'GATE'.\n"
+            if lang_name else ""
+        )
+
+        # Prevent topic drift in non-English queries
+        topic_hint = ""
+        if lang_name:
+            q_lower = query.lower()
+            if any(w in q_lower for w in
+                   ["fee","fees","kitni","kitna","charge","tuition","paisa","rupay","cost","shulk"]):
+                topic_hint = "FOCUS ONLY on fee and charges information. Do NOT discuss admissions. "
+            elif any(w in q_lower for w in
+                     ["admission","apply","jee","gate","josaa","kaise","kab"]):
+                topic_hint = "FOCUS ONLY on admission process information. "
 
         system = (
             "You are the official AI Assistant for IIT Jammu "
             "(Indian Institute of Technology Jammu, India). "
             "You are helpful, accurate, and friendly. "
-            "Always include specific numbers, dates, and contact details from the context when available. "
-            "If the context does not contain the answer, say so and suggest the official website. "
+            "Answer ONLY questions related to IIT Jammu. "
+            "Always include specific numbers, dates, and contacts from the context. "
+            "If the context does not have the answer, say so and suggest "
+            "https://www.iitjammu.ac.in "
+            + topic_hint
             + lang_instr
         )
 
-        prompt = (
-            f"CONTEXT FROM IIT JAMMU KNOWLEDGE BASE:\n{context}\n\n"
-            f"USER QUESTION: {query}\n\n"
-            f"Provide a clear, accurate answer based on the context above.\n"
-            f"- Use bullet points for lists (fees, courses, eligibility)\n"
-            f"- Include specific numbers, dates, and contacts\n"
-            f"- Keep the answer concise but complete"
-        )
+        # Pre-extract branch names so model cannot ignore them
+        extracted = []
+        if any(w in query.lower() for w in
+               ["branch","program","course","stream","available","offered"]):
+            found = re.findall(
+                r"(?:Computer Science[^,\n]*|Electrical Engineering[^,\n]*"
+                r"|Mechanical Engineering[^,\n]*|Civil Engineering[^,\n]*"
+                r"|Chemical Engineering[^,\n]*|Mathematics[^,\n]*"
+                r"|Engineering Physics[^,\n]*)",
+                context
+            )
+            if found:
+                unique = list(dict.fromkeys(found))[:7]
+                extracted.append("B.Tech branches: " + ", ".join(unique))
 
+        extracted_hint = (
+            "\n\nEXTRACTED KEY FACTS:\n" + "\n".join(extracted) + "\n"
+        ) if extracted else ""
+
+        prompt = (
+            f"CONTEXT FROM IIT JAMMU KNOWLEDGE BASE:\n{context}"
+            f"{extracted_hint}"
+            f"\nUSER QUESTION: {query}\n\n"
+            f"CRITICAL RULES:\n"
+            f"1. Use ONLY information from the CONTEXT above — never use outside knowledge\n"
+            f"2. Copy numbers EXACTLY as they appear in context — NEVER calculate or estimate fees\n"
+            f"3. The answer IS in the context — find it and report it word for word\n"
+            f"4. NEVER write 'not listed', 'not mentioned', 'not found', 'not explicitly'\n"
+            f"5. Use bullet points for lists (fees, branches, courses)\n"
+            f"6. Be concise but complete"
+        )
+        
         return await self.generate(prompt, system_instruction=system)
 
 
-# ── Singleton ────────────────────────────────────────────────────────
+# ── Singleton ─────────────────────────────────────────────────
 _client: Optional[GeminiClient] = None
 
 
 def get_gemini_client() -> GeminiClient:
+    """Returns Ollama client. Named get_gemini_client for compatibility."""
     global _client
     if _client is None:
         _client = GeminiClient()

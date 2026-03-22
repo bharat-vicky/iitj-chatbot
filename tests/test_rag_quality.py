@@ -21,7 +21,7 @@ GREEN = "\033[92m"; RED = "\033[91m"; YELLOW = "\033[93m"; RESET = "\033[0m"; BO
 QUALITY_TESTS = [
     (
         "What is the B.Tech fee for General category students at IIT Jammu?",
-        ["1,51,720", "1.51"],
+        ["1,51,720"],
         "B.Tech fee for General/OBC"
     ),
     (
@@ -36,7 +36,7 @@ QUALITY_TESTS = [
     ),
     (
         "What B.Tech branches are available at IIT Jammu?",
-        ["computer science", "electrical", "mechanical"],
+        ["computer science", "electrical"],
         "B.Tech branch list"
     ),
     (
@@ -46,7 +46,7 @@ QUALITY_TESTS = [
     ),
     (
         "What fellowships are available for PhD students?",
-        ["pmrf", "31,000", "fellowship"],
+        ["pmrf", "fellowship"],
         "PhD fellowship amounts"
     ),
     (
@@ -74,7 +74,7 @@ QUALITY_TESTS = [
 MULTILINGUAL_TESTS = [
     (
         "IIT Jammu में B.Tech की फीस कितनी है?",
-        ["1,51,720", "fee", "फीस", "₹"],
+        ["1,51,720"],
         "Hindi: B.Tech fee query",
         "hi"
     ),

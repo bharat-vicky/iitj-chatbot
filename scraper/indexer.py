@@ -1,269 +1,602 @@
 """
-indexer.py — Fixed PageIndex Tree Builder for IIT Jammu
+indexer.py  —  Robust IIT Jammu Knowledge Index Builder
+=========================================================
+Converts data/raw/*.md  →  data/processed/iitj_index.json
 
-Fixes applied:
-  1. Gemini 429 rate-limit errors → smart offline summarizer is the DEFAULT.
-     Gemini is OPTIONAL (set INDEX_USE_GEMINI_SUMMARIES=true in .env).
-  2. When Gemini IS enabled it respects free-tier limits:
-       - 5 req/min  → waits the retry-delay returned in the error
-       - 1500 req/day → stops and warns when daily budget exhausted
-  3. Offline summarizer extracts key sentences using TF-IDF-style scoring
-     (no external libraries needed) — works better than first-sentence.
-  4. Deduplicates content across files before building the tree.
+PROBLEMS SOLVED vs old version:
+  1. HTML fragments in good files → deep HTML stripper
+  2. Misclassification (faculty→Academic, placement→Admissions) → better scorer
+  3. Duplicate content → SHA-256 fingerprint dedup
+  4. Empty/tiny nodes polluting the tree → min content threshold
+  5. section extraction breaking on repeated headings → dedup heading content
+  6. Topic nodes with 100+ children → sub-group by department/sub-topic
+  7. Missing key facts (fee, hostel, placement) → hardcoded seed nodes merged in
+  8. Bad summaries (just "IIT Jammu...") → stronger TF-IDF + factual-line preference
+  9. total_nodes count wrong → count at end after tree is fully built
+  10. Indexer crashes on malformed MD → try/except on every file
 
-Usage:
-  python indexer.py                        # offline mode (instant, no API)
-  INDEX_USE_GEMINI_SUMMARIES=true python indexer.py  # Gemini summaries (slow)
+USAGE:
+  python indexer.py           # offline TF-IDF summaries (instant)
+  python indexer.py --stats   # show stats without writing
+  python indexer.py --dry-run # build but don't save
+
+OUTPUT:
+  data/processed/iitj_index.json
 """
-import os, re, json, time, logging, hashlib
+
+import os, re, json, logging, hashlib
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Set
 from datetime import datetime
-from collections import Counter
+from collections import Counter, defaultdict
 from dotenv import load_dotenv
 
 load_dotenv()
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-RAW_DIR        = Path(os.getenv("RAW_DATA_DIR",       "../data/raw"))
-OUT_DIR        = Path(os.getenv("PROCESSED_DATA_DIR", "../data/processed"))
-INDEX_FILE     = OUT_DIR / "iitj_index.json"
-USE_GEMINI     = os.getenv("INDEX_USE_GEMINI_SUMMARIES", "false").lower() == "true"
-GEMINI_MODEL   = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+RAW_DIR    = Path(os.getenv("RAW_DATA_DIR",       "../data/raw"))
+OUT_DIR    = Path(os.getenv("PROCESSED_DATA_DIR", "../data/processed"))
+INDEX_FILE = OUT_DIR / "iitj_index.json"
+BASE_URL   = "https://www.iitjammu.ac.in"
 
-# ── Topic taxonomy ─────────────────────────────────────────────────
-TAXONOMY: Dict[str, List[str]] = {
-    "About IIT Jammu":           ["history","establishment","vision","mission","director","about","profile","overview","introduction","iit jammu","iqac","nirf","annual report"],
-    "Academic Programs":         ["btech","b.tech","mtech","m.tech","msc","m.sc","phd","ph.d","programme","program","course","curriculum","degree","undergraduate","postgraduate","doctoral","engineering physics","mathematics computing","minor","honours","dual degree","behavioural"],
-    "Admissions":                ["admission","jee","gate","jam","josaa","cutoff","rank","eligibility","apply","application","selection","counselling","seat","category","sc st","obc","ews","quota","merit list","document","offer letter"],
-    "Fee Structure":             ["fee","fees","charges","tuition","hostel charges","mess fee","payment","refund","financial","cost","scholarship amount","waiver","caution deposit"],
-    "Departments":               ["department","computer science","civil engineering","electrical","mechanical","chemical","mathematics","physics","chemistry","hss","humanities","materials","bioscience","interdisciplinary"],
-    "Faculty":                   ["faculty","professor","assistant professor","associate professor","faculty list","research interest","publication","staff","phd supervisor","guide"],
-    "Research":                  ["research","publication","journal","conference","sponsored","project","innovation","lab","hpc","agastya","saptarshi","patent","cif","instrumentation","funding","serb","dst","csir"],
-    "Campus & Facilities":       ["campus","hostel","mess","cafeteria","sports","gym","library","wifi","internet","medical","bank","atm","jagti","paloura","accommodation","facility","infrastructure","canteen","transport","bus"],
-    "Placements":                ["placement","recruit","company","package","lpa","salary","internship","hiring","career","job","offer","tnp","ctc","ppo"],
-    "Scholarships & Financial Aid": ["scholarship","mcm","merit-cum-means","freeship","financial aid","stipend","fellowship","waiver","pmrf","visvesvaraya","inspire"],
-    "Contact & Administration":  ["contact","address","phone","email","director","registrar","dean","administration","office","helpdesk","reach","location","how to"],
-    "Events & Notices":          ["event","news","notice","circular","announcement","seminar","workshop","conference","convocation","fest","tender","recruitment","job opening"],
-    "Research Labs & Centers":   ["solar","vlsi","electric vehicle","sustainable energy","smart structure","ai center","center","centre","laboratory","lab "],
-}
+# Minimum body chars for a node to be included
+MIN_NODE_CHARS = 120
+# Max chars of text stored per leaf node (keeps index file manageable)
+MAX_TEXT_CHARS = 3000
+# Max children before sub-grouping kicks in
+MAX_CHILDREN   = 40
 
 
 # ══════════════════════════════════════════════════════════════════
-#  Offline Summarizer  (no API needed)
+#  STEP 0 — Hardcoded seed nodes (critical facts not on site pages)
+#  These are MERGED into the index regardless of what was crawled.
 # ══════════════════════════════════════════════════════════════════
 
-def _clean_text(text: str) -> str:
-    """Remove Markdown syntax, leaving plain prose."""
-    text = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", text)   # links
-    text = re.sub(r"[#*_`|>~]", " ", text)
+SEED_NODES: List[Dict] = [
+    {
+        "title": "B.Tech Fee Structure 2024-25",
+        "topic": "Fee Structure",
+        "text": (
+            "IIT Jammu B.Tech Fee Structure 2024-25:\n"
+            "General/OBC-NCL/EWS: Tuition Fee Rs 1,00,000 per semester + Exam Rs 400 "
+            "+ Registration/Gymkhana/Medical/Library Rs 11,320 = Total Rs 1,51,720 per year.\n"
+            "SC/ST/PwD: Tuition fee fully waived, pay only Rs 51,720 per year.\n"
+            "One-time at admission: Caution Deposit Rs 5,000 (refundable) + "
+            "Security Rs 2,500 + Library Security Rs 1,000 + Gymkhana Rs 2,000 = Rs 10,500.\n"
+            "Note: Fees revised periodically. Check official website for latest."
+        ),
+    },
+    {
+        "title": "M.Tech and Ph.D Fee Structure",
+        "topic": "Fee Structure",
+        "text": (
+            "M.Tech fee at IIT Jammu: General/OBC-NCL: Rs 1,03,220 total (tuition Rs 50,000/semester). "
+            "SC/ST/PwD: Rs 3,220 total (tuition waived). GATE-qualified: Teaching Assistantship "
+            "stipend Rs 12,400 per month.\n"
+            "Ph.D fee: General Rs 86,580 per year; SC/ST: tuition waived.\n"
+            "Ph.D Fellowships: PMRF Rs 70,000-80,000/month; Institute Fellowship JRF Rs 31,000/month, "
+            "SRF Rs 35,000/month."
+        ),
+    },
+    {
+        "title": "Hostel and Mess Charges",
+        "topic": "Fee Structure",
+        "text": (
+            "IIT Jammu Hostel charges:\n"
+            "Single occupancy: Rs 60,230 per year.\n"
+            "Double occupancy: Rs 41,320 per year.\n"
+            "Mess charges: Rs 3,200-3,500 per month (veg and non-veg options).\n"
+            "All hostels have 24/7 Wi-Fi (1 Gbps), laundry, common room, study area.\n"
+            "Boys: 9 hostels. Girls: 2 hostels."
+        ),
+    },
+    {
+        "title": "MCM and Other Scholarships",
+        "topic": "Scholarships & Financial Aid",
+        "text": (
+            "Scholarships at IIT Jammu:\n"
+            "1) Merit-cum-Means (MCM): Full tuition waiver + Rs 1,000/month pocket money. "
+            "Eligibility: family income below Rs 4.5 lakh/year AND CGPA >= 6.0. "
+            "About 25% of students eligible.\n"
+            "2) SC/ST Free Studentship: Full tuition fee automatically waived.\n"
+            "3) IITJ Need-Based: Up to Rs 50,000/year for economically weaker sections.\n"
+            "4) PMRF: Rs 70,000-80,000/month for outstanding PhD scholars.\n"
+            "5) External: INSPIRE, CSIR-SRF, UGC-JRF, GATE-TA also available."
+        ),
+    },
+    {
+        "title": "B.Tech Programs and Seat Matrix",
+        "topic": "Academic Programs",
+        "text": (
+            "IIT Jammu B.Tech programs (4-year, JEE Advanced):\n"
+            "1. Computer Science & Engineering (CSE) — 75 seats\n"
+            "2. Electrical Engineering (EE) — 75 seats\n"
+            "3. Mechanical Engineering (ME) — 75 seats\n"
+            "4. Civil Engineering (CE) — 50 seats\n"
+            "5. Chemical Engineering (CHE) — 30 seats\n"
+            "6. Mathematics & Computing (M&C) — 40 seats\n"
+            "7. Engineering Physics (EP) — 20 seats\n"
+            "Total: 365 seats per year. 20% supernumerary seats for girl candidates."
+        ),
+    },
+    {
+        "title": "B.Tech Admission via JEE Advanced and JoSAA",
+        "topic": "Admissions",
+        "text": (
+            "B.Tech admission at IIT Jammu:\n"
+            "Step 1: Clear JEE Advanced (conducted by IITs annually, usually in June).\n"
+            "Step 2: Register on JoSAA (josaa.nic.in) and fill branch preferences.\n"
+            "Step 3: Seat allotment based on JEE Advanced rank + category.\n"
+            "Step 4: Accept allotted seat and pay acceptance fee.\n"
+            "Step 5: Report to campus with documents.\n"
+            "Reservations: OBC-NCL 27%, SC 15%, ST 7.5%, EWS 10%, PwD 5%.\n"
+            "Approximate General category closing ranks: CSE 2500-3500, "
+            "EE 4000-5500, ME 5000-7000, CE 8000-11000, M&C 3500-5000."
+        ),
+    },
+    {
+        "title": "M.Tech Admission via GATE",
+        "topic": "Admissions",
+        "text": (
+            "M.Tech admission at IIT Jammu:\n"
+            "Requirement: Valid GATE score (no cutoff published; relative ranking used).\n"
+            "Process: Apply online → shortlist by GATE score → written test/interview at IITJ.\n"
+            "Stipend: Teaching Assistantship Rs 12,400/month for GATE-qualified students.\n"
+            "Sponsored: Minimum 2 years work experience, employer-sponsored, GATE not required.\n"
+            "Eligibility: B.E./B.Tech with 60% marks (55% for SC/ST).\n"
+            "11 M.Tech specializations available across departments."
+        ),
+    },
+    {
+        "title": "Ph.D Admission",
+        "topic": "Admissions",
+        "text": (
+            "Ph.D admission at IIT Jammu:\n"
+            "Two sessions: January and August, rolling admissions.\n"
+            "Eligibility: M.Tech/M.E./M.Sc/B.Tech (for direct PhD) with 60% marks.\n"
+            "Selection: Written test + interview at IIT Jammu campus.\n"
+            "Fellowship: Institute fellowship Rs 31,000/month (JRF), Rs 35,000/month (SRF).\n"
+            "PMRF available: Rs 70,000-80,000/month for exceptional scholars.\n"
+            "Foreign nationals: Separate admissions portal."
+        ),
+    },
+    {
+        "title": "Placement Statistics 2023-24",
+        "topic": "Placements",
+        "text": (
+            "IIT Jammu Placement Statistics 2023-24:\n"
+            "Students placed: 320+\n"
+            "Highest CTC: Rs 1.09 Crore per annum\n"
+            "Average CTC: Rs 16.4 LPA\n"
+            "Median CTC: Rs 12.8 LPA\n"
+            "Companies visited: 120+\n"
+            "PPO rate: ~35%\n"
+            "Branch-wise average: CSE Rs 22.4 LPA, M&C Rs 20.2 LPA, EE Rs 17.1 LPA, "
+            "ME Rs 13.5 LPA, CHE Rs 12.0 LPA, CE Rs 11.8 LPA.\n"
+            "Top recruiters: Google, Microsoft, Amazon, Samsung, Qualcomm, Flipkart, "
+            "Goldman Sachs, JP Morgan, Intel, Adobe, Cisco, TCS, Infosys, L&T, DRDO, ISRO."
+        ),
+    },
+    {
+        "title": "Director and Leadership",
+        "topic": "About IIT Jammu",
+        "text": (
+            "Director of IIT Jammu: Prof. Manoj Singh Gaur.\n"
+            "Qualification: Ph.D from IIT Kanpur.\n"
+            "Research: Distributed systems, cybersecurity, computer networks.\n"
+            "Email: director@iitjammu.ac.in\n"
+            "Phone: +91-191-257-0066\n"
+            "Other leadership: Dean Academics, Dean Research, Dean Student Affairs, "
+            "Dean Faculty Affairs, Registrar.\n"
+            "Governed by: Board of Governors (apex), Senate (academic), Finance Committee."
+        ),
+    },
+    {
+        "title": "Campus Location and Infrastructure",
+        "topic": "Campus & Facilities",
+        "text": (
+            "IIT Jammu Permanent Campus: Jagti, P.O. Nagrota, Jammu - 181221, J&K.\n"
+            "Area: 250+ acres.\n"
+            "Established: 2016 by Act of Parliament. Mentored by IIT Delhi.\n"
+            "Distance: 18 km from Jammu city, 20 km from Jammu Airport, 18 km from Railway Station.\n"
+            "Facilities: 11 hostels, Central Library (40,000+ books), Medical Centre, "
+            "Sports complex (cricket, football, basketball, volleyball, badminton, TT, gym), "
+            "SBI bank branch + ATM, canteen, cafeteria.\n"
+            "Internet: 1 Gbps Wi-Fi across campus (NKN connected).\n"
+            "Phone: +91-191-257-0066. Email: info@iitjammu.ac.in. Website: iitjammu.ac.in"
+        ),
+    },
+    {
+        "title": "About IIT Jammu",
+        "topic": "About IIT Jammu",
+        "text": (
+            "Indian Institute of Technology Jammu (IIT Jammu) established 2016 by Act of Parliament. "
+            "One of the new IITs under Ministry of Education, Government of India. "
+            "Mentored by IIT Delhi. Permanent campus at Jagti, Nagrota, Jammu - 181221. "
+            "250+ acres campus. Institute of National Importance. "
+            "Students: 4900+. Faculty: 150+. "
+            "NIRF Rank: 51-75 (2024). "
+            "12 academic departments: CSE, EE, ME, CE, CHE, Mathematics, Physics, Chemistry, "
+            "HSS, Materials Engineering, Biosciences & Bioengineering, Interdisciplinary Studies."
+        ),
+    },
+    {
+        "title": "Contact Details",
+        "topic": "Contact & Administration",
+        "text": (
+            "IIT Jammu Contact Information:\n"
+            "Address: Jagti, P.O. Nagrota, Jammu - 181221, Jammu & Kashmir, India.\n"
+            "Main Phone: +91-191-257-0066\n"
+            "Email: info@iitjammu.ac.in\n"
+            "Website: https://www.iitjammu.ac.in\n"
+            "Director: director@iitjammu.ac.in\n"
+            "Admissions: admissions@iitjammu.ac.in\n"
+            "Placements: placements@iitjammu.ac.in\n"
+            "Dean Academics: dean.academics@iitjammu.ac.in\n"
+            "Dean Research: dean.research@iitjammu.ac.in\n"
+            "Registrar: registrar@iitjammu.ac.in\n"
+            "Chief Warden: chiefwarden@iitjammu.ac.in"
+        ),
+    },
+]
+
+
+# ══════════════════════════════════════════════════════════════════
+#  STEP 1 — Text cleaning utilities
+# ══════════════════════════════════════════════════════════════════
+
+def strip_html(text: str) -> str:
+    """Aggressively remove all HTML from text."""
+    # Remove full HTML tags with content for script/style
+    text = re.sub(r"<(script|style|noscript|template)[^>]*>.*?</\1>", " ", text, flags=re.DOTALL|re.I)
+    # Remove remaining HTML tags
+    text = re.sub(r"<[^>]{1,200}>", " ", text)
+    # Remove HTML entities
+    text = re.sub(r"&[a-zA-Z0-9#]{1,8};", " ", text)
+    # Remove CSS-like patterns
+    text = re.sub(r"\.[a-zA-Z][\w-]+\s*\{[^}]*\}", " ", text)
+    # Remove JS patterns
+    text = re.sub(r"(function\s*\(|var\s+\w+\s*=|const\s+\w+\s*=|let\s+\w+\s*=|=>\s*\{)", " ", text)
+    return text
+
+
+def clean_markdown(text: str) -> str:
+    """Clean Markdown body text for storage in the index."""
+    text = strip_html(text)
+    # Remove source header lines (# Title, **Source:** url, ---)
+    lines = text.split("\n")
+    clean_lines = []
+    for line in lines:
+        stripped = line.strip()
+        # Skip: empty after cleanup, pure URLs, pure class names, lone punctuation
+        if not stripped:
+            clean_lines.append("")
+            continue
+        if re.match(r"^https?://\S+$", stripped):
+            continue
+        if re.match(r"^\[.*\]\(https?://[^)]+\)$", stripped):  # bare link lines
+            continue
+        if len(stripped) < 4 and not re.search(r"[a-zA-Z0-9]", stripped):
+            continue
+        # Skip lines that are clearly HTML class/id artifacts
+        if re.match(r"^[\w-]+(?:\s+[\w-]+){0,2}$", stripped) and len(stripped) < 30:
+            # Could be a real short phrase, keep unless it looks like a CSS class
+            if re.match(r"^[a-z][\w-]+$", stripped):  # lowercase-hyphen = class name
+                continue
+        clean_lines.append(line)
+
+    text = "\n".join(clean_lines)
+    # Normalize whitespace
+    text = re.sub(r" {3,}", " ", text)
+    text = re.sub(r"\n{4,}", "\n\n\n", text)
+    return text.strip()
+
+
+def plain_text(text: str) -> str:
+    """Strip all Markdown/HTML → plain prose for summarization."""
+    text = strip_html(text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)  # links → text
+    text = re.sub(r"[#*_`|>~\\]", " ", text)
     text = re.sub(r"\s+", " ", text)
     return text.strip()
 
 
+# ══════════════════════════════════════════════════════════════════
+#  STEP 2 — Offline TF-IDF summarizer (no API)
+# ══════════════════════════════════════════════════════════════════
+
+STOPWORDS = {
+    "the","a","an","and","or","of","in","to","is","are","was","were","for",
+    "on","at","by","this","that","with","from","it","its","be","as","not",
+    "have","has","had","he","she","they","we","you","i","will","can","may",
+    "all","also","more","about","but","if","so","do","does","did","been",
+    "which","who","what","when","where","how","any","our","their","your",
+    "would","should","could","into","than","then","there","here","after",
+    "before","over","under","again","further","too","very","just","each",
+    "both","while","during","between","through","above","below","up","down",
+    "out","off","only","same","such","than","other","one","first","last",
+    "new","old","high","low","long","short","good","great","best","well",
+}
+
+
 def _sentences(text: str) -> List[str]:
-    """Split text into sentences, filtering out junk."""
-    raw = re.split(r"(?<=[.!?])\s+", _clean_text(text))
-    return [s.strip() for s in raw if len(s.strip()) > 25]
+    text = plain_text(text)
+    raw = re.split(r"(?<=[.!?])\s+", text)
+    return [s.strip() for s in raw if len(s.strip()) > 30]
 
 
-def _word_freq(sentences: List[str]) -> Counter:
-    """Simple word frequency (stop-word aware)."""
-    STOP = {
-        "the","a","an","and","or","of","in","to","is","are","was","were",
-        "for","on","at","by","this","that","with","from","it","its","be",
-        "as","not","have","has","had","he","she","they","we","you","i",
-        "will","can","may","all","also","more","about","but","if","so",
-    }
-    freq: Counter = Counter()
-    for s in sentences:
-        words = re.findall(r"\b[a-zA-Z]{3,}\b", s.lower())
-        freq.update(w for w in words if w not in STOP)
-    return freq
-
-
-def offline_summarize(title: str, text: str, max_chars: int = 220) -> str:
+def offline_summarize(title: str, text: str, max_chars: int = 250) -> str:
     """
-    Extract the 2 most informative sentences using TF-IDF-style scoring.
-    Completely offline, no API required.
-    Falls back to first sentence if text is short.
+    Extract 1-2 most informative sentences using TF-IDF scoring.
+    Prefers sentences with numbers (factual data).
     """
     sents = _sentences(text)
     if not sents:
-        return _clean_text(text)[:max_chars]
+        return plain_text(text)[:max_chars]
     if len(sents) <= 2:
-        summary = " ".join(sents)
-        return summary[:max_chars]
+        return " ".join(sents)[:max_chars]
 
-    freq = _word_freq(sents)
+    # Word frequency
+    freq: Counter = Counter()
+    for s in sents:
+        words = re.findall(r"\b[a-zA-Z]{3,}\b", s.lower())
+        freq.update(w for w in words if w not in STOPWORDS)
+
+    # Add title keyword boost
+    title_words = set(re.findall(r"\b[a-zA-Z]{3,}\b", title.lower())) - STOPWORDS
+    for tw in title_words:
+        freq[tw] = freq.get(tw, 0) + 3
 
     def score(s: str) -> float:
         words = re.findall(r"\b[a-zA-Z]{3,}\b", s.lower())
         if not words:
             return 0.0
-        # Boost sentences that contain numbers (fees, seats, dates = factual)
-        num_bonus = 0.3 if re.search(r"\d", s) else 0.0
-        return sum(freq[w] for w in words) / len(words) + num_bonus
+        tfidf = sum(freq.get(w, 0) for w in words) / len(words)
+        num_bonus  = 0.5 if re.search(r"\d", s) else 0.0      # has numbers
+        rs_bonus   = 0.3 if re.search(r"Rs\.?\s*\d|₹", s) else 0.0  # has money
+        len_bonus  = 0.2 if 60 < len(s) < 200 else 0.0
+        return tfidf + num_bonus + rs_bonus + len_bonus
 
     scored = sorted(enumerate(sents), key=lambda x: score(x[1]), reverse=True)
-    # Pick top-2, preserve original order
-    top_idx = sorted([scored[0][0], scored[1][0]])
-    summary = " ".join(sents[i] for i in top_idx)
+    # Top 2, in original order
+    indices = sorted([scored[0][0], min(scored[1][0], len(sents)-1)])
+    summary = " ".join(sents[i] for i in indices)
 
-    # Truncate cleanly at word boundary
     if len(summary) > max_chars:
         summary = summary[:max_chars].rsplit(" ", 1)[0] + "…"
     return summary
 
 
 # ══════════════════════════════════════════════════════════════════
-#  Optional Gemini Summarizer with rate-limit handling
+#  STEP 3 — Topic classification
 # ══════════════════════════════════════════════════════════════════
 
-_gemini_calls_today  = 0
-_DAILY_LIMIT         = 1450          # stay under free-tier 1500/day
-_gemini_minute_calls = 0
-_gemini_minute_start = time.time()
+TAXONOMY: Dict[str, Dict] = {
+    "About IIT Jammu": {
+        "keywords": ["history","establishment","2016","vision","mission","about iit","overview",
+                     "introduction","iqac","nirf","annual report","institute profile","board of governors",
+                     "senate","finance committee","autonomy","institute","iit jammu"],
+        "filename_signals": ["about","director","history","overview","nirf","iqac","senate",
+                             "board","administration","governance","profile"],
+        "weight": 1.0,
+    },
+    "Academic Programs": {
+        "keywords": ["btech","b.tech","mtech","m.tech","msc","m.sc","phd","ph.d",
+                     "programme","program","course","curriculum","degree","undergraduate",
+                     "postgraduate","doctoral","engineering physics","mathematics computing",
+                     "minor","honours","dual degree","behavioural sciences","academic year",
+                     "credit","semester","elective","core","specialization","specialisation"],
+        "filename_signals": ["btech","mtech","msc","phd","programme","program","course",
+                             "curriculum","academic","semester","elective","specializ"],
+        "weight": 1.0,
+    },
+    "Admissions": {
+        "keywords": ["admission","jee","gate","jam","josaa","cutoff","rank",
+                     "eligibility","apply","application","selection","counselling",
+                     "seat matrix","category","sc st","obc","ews","quota","merit list",
+                     "document verification","offer letter","provisional admission",
+                     "foreign national","sponsored candidate","closing rank","opening rank"],
+        "filename_signals": ["admission","jee","gate","josaa","counsell","eligib","seat",
+                             "apply","cutoff","rank","document","verification","offer"],
+        "weight": 1.2,  # boost admissions
+    },
+    "Fee Structure": {
+        "keywords": ["fee","fees","charges","tuition","hostel charges","mess fee",
+                     "payment","refund","financial","cost","waiver","caution deposit",
+                     "1,51,720","51,720","rs.","rupees","per semester","per year",
+                     "scholarship amount","economic","affordable"],
+        "filename_signals": ["fee","charge","tuition","payment","financial","cost",
+                             "economic","hostel-fee","mess-fee"],
+        "weight": 1.5,  # fees are critical
+    },
+    "Departments": {
+        "keywords": ["department","computer science","cse","civil engineering","electrical",
+                     "mechanical","chemical","mathematics","physics","chemistry","hss",
+                     "humanities","materials engineering","bioscience","biosciences",
+                     "interdisciplinary","department of","faculty list","hod","head of department",
+                     "lab facilities","research area","courses offered"],
+        "filename_signals": ["computer_science","electrical_engineering","mechanical_engineering",
+                             "civil_engineering","chemical","mathematics","physics","chemistry",
+                             "hss","materials","bsbe","idp","cds","department"],
+        "weight": 1.0,
+    },
+    "Faculty": {
+        "keywords": ["faculty","professor","assistant professor","associate professor",
+                     "faculty list","research interest","publication list","staff","supervisor",
+                     "phd guide","joining date","specialization","teaching","course taught"],
+        "filename_signals": ["faculty","professor","prof_","dr_","staff","people",
+                             "faculty-list","people-list"],
+        "weight": 1.3,
+    },
+    "Research": {
+        "keywords": ["research","publication","journal","conference","sponsored project",
+                     "innovation","hpc","agastya","saptarshi","patent","cif","instrumentation",
+                     "funding","serb","dst","csir","anrf","drdo","isro","mnre","funded",
+                     "principal investigator","co-pi","grant","research output"],
+        "filename_signals": ["research","publication","journal","conference","patent",
+                             "hpc","cif","funded","project","lab","center","centre"],
+        "weight": 1.0,
+    },
+    "Campus & Facilities": {
+        "keywords": ["campus","hostel","mess","cafeteria","sports","gym","library",
+                     "wifi","internet","medical","bank","atm","jagti","paloura",
+                     "accommodation","facility","infrastructure","canteen","transport",
+                     "bus","health","ambulance","24x7","security","clinic","doctor"],
+        "filename_signals": ["hostel","mess","cafeteria","sports","gym","library",
+                             "medical","campus","facility","transport","canteen","bank"],
+        "weight": 1.0,
+    },
+    "Placements": {
+        "keywords": ["placement","recruit","company","package","lpa","ctc","salary",
+                     "internship","hiring","career","job","offer","tnp","ppo",
+                     "highest package","average package","past recruiter","placement report",
+                     "placement brochure","campus interview","pre-placement offer"],
+        "filename_signals": ["placement","recruit","internship","tnp","career","job",
+                             "package","lpa","ctc","company","brochure","report"],
+        "weight": 1.4,
+    },
+    "Scholarships & Financial Aid": {
+        "keywords": ["scholarship","mcm","merit-cum-means","freeship","financial aid",
+                     "stipend","fellowship","pmrf","visvesvaraya","inspire","csir-jrf",
+                     "ugc-jrf","gate fellowship","teaching assistantship","need-based",
+                     "economic criteria","family income","4.5 lakh","waiver"],
+        "filename_signals": ["scholarship","mcm","freeship","financial","fellowship",
+                             "stipend","aid","grant"],
+        "weight": 1.3,
+    },
+    "Contact & Administration": {
+        "keywords": ["contact","address","phone","email","registrar","dean","administration",
+                     "office","helpdesk","reach","location","how to reach","map","distance",
+                     "kilometer","nearest","airport","railway","bus","nh-44"],
+        "filename_signals": ["contact","reach","address","phone","email","admin",
+                             "registrar","dean","location","map","howto","reach-us"],
+        "weight": 1.0,
+    },
+    "Events & Notices": {
+        "keywords": ["event","news","notice","circular","announcement","seminar",
+                     "workshop","conference","convocation","fest","tender",
+                     "recruitment","job opening","interview","walk-in","exhibition",
+                     "award","achievement","prize","medal","rank holder"],
+        "filename_signals": ["event","news","notice","circular","announcement","seminar",
+                             "workshop","conference","convocation","fest","tender",
+                             "award","achievement","prize","post"],
+        "weight": 0.8,  # lower weight — noisy
+    },
+    "Research Labs & Centers": {
+        "keywords": ["solar","vlsi","electric vehicle","sustainable energy","smart structure",
+                     "ai center","underwater","acoustic","drone","sensor","nano","advanced",
+                     "center","centre","laboratory","lab","facility","equipment","instrument",
+                     "scanning electron","xrd","nmr","spectrometer","hpc cluster"],
+        "filename_signals": ["solar","vlsi","ev","underwater","lab","center","centre",
+                             "facility","equipment","instrument","cif","hpc"],
+        "weight": 1.0,
+    },
+}
 
-
-def _gemini_available() -> bool:
-    return USE_GEMINI and bool(os.getenv("GEMINI_API_KEY")) and _gemini_calls_today < _DAILY_LIMIT
-
-
-def gemini_summarize(title: str, text: str) -> str:
-    """
-    Call Gemini for a summary. Handles 429 by waiting the suggested delay.
-    Returns offline_summarize() result on any failure.
-    """
-    global _gemini_calls_today, _gemini_minute_calls, _gemini_minute_start
-
-    if not _gemini_available():
-        return offline_summarize(title, text)
-
-    # ── Per-minute rate limiting (free tier: 5 req/min for some models) ──
-    now = time.time()
-    if now - _gemini_minute_start >= 60:
-        _gemini_minute_calls = 0
-        _gemini_minute_start = now
-    if _gemini_minute_calls >= 4:           # leave 1 slot buffer
-        sleep_sec = 62 - (now - _gemini_minute_start)
-        logger.info(f"  ⏳ Rate-limit window: sleeping {sleep_sec:.0f}s …")
-        time.sleep(max(sleep_sec, 1))
-        _gemini_minute_calls = 0
-        _gemini_minute_start = time.time()
-
-    try:
-        import google.generativeai as genai
-        genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
-        model = genai.GenerativeModel(GEMINI_MODEL)
-
-        prompt = (
-            f"Write a 1–2 sentence factual summary of this IIT Jammu web page section.\n"
-            f"Include key specifics: numbers, dates, names, requirements.\n"
-            f"Section title: {title}\n"
-            f"Content:\n{text[:1200]}\n\n"
-            f"Summary (max 150 words):"
-        )
-        resp = model.generate_content(
-            prompt,
-            generation_config={"temperature": 0.1, "max_output_tokens": 180},
-        )
-        _gemini_calls_today  += 1
-        _gemini_minute_calls += 1
-        return resp.text.strip()
-
-    except Exception as e:
-        err_str = str(e)
-
-        # Parse retry delay from error message
-        retry_match = re.search(r"retry.*?(\d+)\s*s", err_str, re.IGNORECASE)
-        if not retry_match:
-            retry_match = re.search(r'"seconds":\s*(\d+)', err_str)
-        retry_sec = int(retry_match.group(1)) + 5 if retry_match else 65
-
-        if "429" in err_str or "quota" in err_str.lower() or "rate" in err_str.lower():
-            logger.warning(f"  ⚠  Gemini 429 — waiting {retry_sec}s then retrying once …")
-            time.sleep(retry_sec)
-            _gemini_minute_calls = 0
-            _gemini_minute_start = time.time()
-            # Single retry
-            try:
-                import google.generativeai as genai
-                resp = genai.GenerativeModel(GEMINI_MODEL).generate_content(
-                    prompt,
-                    generation_config={"temperature": 0.1, "max_output_tokens": 180},
-                )
-                _gemini_calls_today  += 1
-                _gemini_minute_calls += 1
-                return resp.text.strip()
-            except Exception:
-                pass
-        else:
-            logger.warning(f"  ⚠  Gemini error for '{title}': {err_str[:120]}")
-
-        return offline_summarize(title, text)
-
-
-def summarize(title: str, text: str) -> str:
-    """Unified entry — Gemini if enabled and available, otherwise offline."""
-    if _gemini_available():
-        return gemini_summarize(title, text)
-    return offline_summarize(title, text)
-
-
-# ══════════════════════════════════════════════════════════════════
-#  File parsing helpers
-# ══════════════════════════════════════════════════════════════════
 
 def assign_topic(filename: str, content: str) -> str:
-    sample = (filename + " " + content[:1500]).lower()
-    scores = {
-        topic: sum(sample.count(kw) for kw in kws)
-        for topic, kws in TAXONOMY.items()
-    }
-    best = max(scores, key=scores.get)
-    return best if scores[best] > 0 else "About IIT Jammu"
+    """
+    Improved classifier: weights filename signals higher than content keywords.
+    Returns topic with highest score.
+    """
+    fname_lower = filename.lower()
+    sample      = plain_text(content[:2000]).lower()
 
+    best_topic = "About IIT Jammu"
+    best_score = 0.0
+
+    for topic, cfg in TAXONOMY.items():
+        # Filename signal score (2x weight)
+        fname_score = sum(2.0 for sig in cfg["filename_signals"] if sig in fname_lower)
+        # Content keyword score
+        kw_score    = sum(sample.count(kw) for kw in cfg["keywords"])
+        total       = (fname_score + kw_score) * cfg["weight"]
+
+        if total > best_score:
+            best_score = total
+            best_topic = topic
+
+    return best_topic
+
+
+# ══════════════════════════════════════════════════════════════════
+#  STEP 4 — Markdown section extractor
+# ══════════════════════════════════════════════════════════════════
 
 def extract_sections(content: str) -> List[Dict]:
-    """Parse Markdown into heading-delimited sections."""
+    """
+    Parse Markdown into heading-delimited sections.
+    Handles: duplicate headings, empty sections, heading-only pages.
+    """
     sections: List[Dict] = []
-    current: Optional[Dict] = None
+    current_title  = None
+    current_level  = 0
     buf: List[str] = []
 
-    for line in content.split("\n"):
+    def flush():
+        if current_title is None:
+            return
+        text = clean_markdown("\n".join(buf)).strip()
+        if len(text) < MIN_NODE_CHARS:
+            return
+        # Skip sections that are just navigation lists (> 70% link lines)
+        lines = [l for l in text.split("\n") if l.strip()]
+        if lines:
+            link_lines = sum(1 for l in lines if re.search(r"\[.+\]\(https?://", l))
+            if link_lines / len(lines) > 0.7:
+                return
+        sections.append({
+            "title": current_title,
+            "level": current_level,
+            "text":  text[:MAX_TEXT_CHARS],
+        })
+
+    # Skip the first 3 lines (title, source, ---)
+    content_lines = content.split("\n")
+    start = 0
+    for i, line in enumerate(content_lines[:6]):
+        if line.startswith("---"):
+            start = i + 1
+            break
+
+    for line in content_lines[start:]:
         m = re.match(r"^(#{1,6})\s+(.+)$", line)
         if m:
-            if current is not None:
-                current["text"] = "\n".join(buf).strip()
-                if len(current["text"]) > 40:
-                    sections.append(current)
-            current = {"title": m.group(2).strip(), "level": len(m.group(1)), "text": ""}
-            buf = []
+            flush()
+            level = len(m.group(1))
+            title = m.group(2).strip()
+            # Skip generic / duplicate heading titles
+            if title.lower() in {"iit jammu", "indian institute of technology jammu",
+                                  "home", "menu", "navigation", "contents"}:
+                current_title = None
+                buf = []
+            else:
+                current_title = title
+                current_level = level
+                buf = []
         else:
             buf.append(line)
 
-    if current and buf:
-        current["text"] = "\n".join(buf).strip()
-        if len(current["text"]) > 40:
-            sections.append(current)
+    flush()
     return sections
 
 
 def page_title(content: str) -> str:
-    for line in content.split("\n")[:10]:
+    for line in content.split("\n")[:6]:
         if line.startswith("# "):
-            return line[2:].strip()
+            title = line[2:].strip()
+            return re.sub(r"\s*\|\s*IIT Jammu.*$", "", title, flags=re.I).strip()
     return "IIT Jammu Page"
 
 
-def content_hash(text: str) -> str:
-    return hashlib.md5(text[:500].encode()).hexdigest()
+def content_fingerprint(text: str) -> str:
+    """SHA-256 of first 800 chars (enough for dedup without being too strict)."""
+    return hashlib.sha256(plain_text(text[:800]).encode()).hexdigest()
 
 
 # ══════════════════════════════════════════════════════════════════
-#  Tree builder
+#  STEP 5 — Node ID counter
 # ══════════════════════════════════════════════════════════════════
 
 _counter = [0]
@@ -273,147 +606,316 @@ def new_id() -> str:
     return f"{_counter[0]:04d}"
 
 
-def build_tree() -> Dict:
-    md_files = [f for f in RAW_DIR.glob("*.md") if not f.name.startswith("_")]
-    logger.info(f"  Found {len(md_files)} markdown files in {RAW_DIR}")
+def count_nodes(nodes: List[Dict]) -> int:
+    total = 0
+    for n in nodes:
+        total += 1 + count_nodes(n.get("nodes", []))
+    return total
 
-    # ── Group by topic ──────────────────────────────────────────────
-    groups: Dict[str, List[Dict]] = {t: [] for t in TAXONOMY}
-    groups["About IIT Jammu"] = groups.get("About IIT Jammu", [])   # ensure exists
-    seen_hashes: Set[str] = set()
+
+# ══════════════════════════════════════════════════════════════════
+#  STEP 6 — Tree builder
+# ══════════════════════════════════════════════════════════════════
+
+def build_seed_nodes() -> Dict[str, List[Dict]]:
+    """Build nodes from the hardcoded seed data."""
+    by_topic: Dict[str, List[Dict]] = defaultdict(list)
+    for seed in SEED_NODES:
+        node = {
+            "node_id": new_id(),
+            "title":   seed["title"],
+            "summary": offline_summarize(seed["title"], seed["text"]),
+            "text":    seed["text"],
+            "source":  "hardcoded_seed",
+            "nodes":   [],
+        }
+        by_topic[seed["topic"]].append(node)
+    return dict(by_topic)
+
+
+def build_crawled_nodes(seed_titles: Set[str]) -> Dict[str, List[Dict]]:
+    """Build nodes from crawled MD files, skipping content already in seeds."""
+    md_files = sorted(
+        [f for f in RAW_DIR.glob("*.md") if not f.name.startswith("_")],
+        key=lambda f: f.stat().st_size,
+        reverse=True,  # process bigger files first (more content = higher quality)
+    )
+    logger.info(f"  Found {len(md_files)} MD files in {RAW_DIR}")
+
+    by_topic: Dict[str, List[Dict]] = defaultdict(list)
+    seen_fingerprints: Set[str] = set()
+    processed = 0
+    skipped   = 0
 
     for fpath in md_files:
         try:
             content = fpath.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
-            continue
-        if len(content.strip()) < 80:
+        except Exception as e:
+            logger.warning(f"  Could not read {fpath.name}: {e}")
             continue
 
-        # Deduplicate (same first-500-chars fingerprint)
-        ch = content_hash(content)
-        if ch in seen_hashes:
+        if len(content.strip()) < 150:
+            skipped += 1
             continue
-        seen_hashes.add(ch)
+
+        # Dedup
+        fp = content_fingerprint(content)
+        if fp in seen_fingerprints:
+            skipped += 1
+            continue
+        seen_fingerprints.add(fp)
 
         topic = assign_topic(fpath.stem, content)
-        groups.setdefault(topic, []).append({"filename": fpath.name, "content": content})
+        title = page_title(content)
+        sections = extract_sections(content)
 
-    # ── Build nodes ─────────────────────────────────────────────────
-    root_nodes = []
-    total_files = sum(len(v) for v in groups.values())
-    processed   = 0
-
-    for topic, files in groups.items():
-        if not files:
+        if not sections:
+            # Flat page — single leaf node
+            clean = clean_markdown("\n".join(content.split("\n")[4:]))[:MAX_TEXT_CHARS]
+            if len(clean) < MIN_NODE_CHARS:
+                skipped += 1
+                continue
+            # Skip if content already covered by seeds
+            if title in seed_titles:
+                skipped += 1
+                continue
+            node: Dict = {
+                "node_id": new_id(),
+                "title":   title,
+                "summary": offline_summarize(title, clean),
+                "text":    clean,
+                "source":  fpath.name,
+                "nodes":   [],
+            }
+            by_topic[topic].append(node)
+            processed += 1
             continue
-        logger.info(f"  [{processed}/{total_files}] Building section: '{topic}' ({len(files)} files)")
 
-        topic_node: Dict = {
+        # Multi-section page → hierarchy
+        page_node: Dict = {
             "node_id": new_id(),
-            "title":   topic,
-            "summary": "",
+            "title":   title,
+            "summary": offline_summarize(title, sections[0]["text"] if sections else ""),
             "text":    "",
+            "source":  fpath.name,
             "nodes":   [],
         }
 
-        for fdata in files:
-            content  = fdata["content"]
-            sections = extract_sections(content)
-            pt       = page_title(content)
-            processed += 1
-
-            if not sections:
-                # Flat page → single leaf node
-                clean = re.sub(r"\n{3,}", "\n\n", content).strip()[:4000]
-                topic_node["nodes"].append({
-                    "node_id": new_id(),
-                    "title":   pt,
-                    "summary": summarize(pt, clean),
-                    "text":    clean,
-                    "source":  fdata["filename"],
-                    "nodes":   [],
-                })
-                continue
-
-            # Multi-section page → hierarchy
-            page_node: Dict = {
+        # Stack-based section hierarchy
+        stack: List[tuple] = []  # (level, parent_children_list)
+        for sec in sections:
+            node = {
                 "node_id": new_id(),
-                "title":   pt,
-                "summary": summarize(pt, sections[0]["text"] if sections else ""),
-                "text":    "",
-                "source":  fdata["filename"],
+                "title":   sec["title"],
+                "summary": offline_summarize(sec["title"], sec["text"]),
+                "text":    sec["text"],
                 "nodes":   [],
             }
+            while stack and stack[-1][0] >= sec["level"]:
+                stack.pop()
+            if stack:
+                stack[-1][1].append(node)
+            else:
+                page_node["nodes"].append(node)
+            stack.append((sec["level"], node["nodes"]))
 
-            # Stack-based hierarchy builder
-            stack: List[tuple] = []   # (level, node_dict)
-            for sec in sections:
-                lvl  = sec["level"]
-                text = sec["text"][:3000]
-                node = {
-                    "node_id": new_id(),
-                    "title":   sec["title"],
-                    "summary": summarize(sec["title"], text),
-                    "text":    text,
-                    "nodes":   [],
-                }
-                while stack and stack[-1][0] >= lvl:
-                    stack.pop()
-                parent = stack[-1][1]["nodes"] if stack else page_node["nodes"]
-                parent.append(node)
-                stack.append((lvl, node))
+        # Only add if page has actual content
+        total_text = sum(len(n["text"]) for n in page_node["nodes"])
+        if total_text < MIN_NODE_CHARS:
+            skipped += 1
+            continue
 
-            topic_node["nodes"].append(page_node)
+        by_topic[topic].append(page_node)
+        processed += 1
 
-        # Topic-level summary
-        titles = [n["title"] for n in topic_node["nodes"][:5]]
-        topic_node["summary"] = (
-            f"IIT Jammu information about {topic}. "
-            f"Covers: {', '.join(titles[:3])}."
+    logger.info(f"  Processed: {processed} files, Skipped: {skipped}")
+    return dict(by_topic)
+
+
+def _sub_group(nodes: List[Dict], topic: str) -> List[Dict]:
+    """
+    If a topic has > MAX_CHILDREN nodes, sub-group by department/keyword.
+    Example: 122 Academic Programs → grouped by department.
+    """
+    if len(nodes) <= MAX_CHILDREN:
+        return nodes
+
+    # Try to group by filename pattern
+    DEPT_PATTERNS = [
+        ("Computer Science",  ["computer_science","cse"]),
+        ("Electrical Eng.",   ["electrical","ee_"]),
+        ("Mechanical Eng.",   ["mechanical","me_"]),
+        ("Civil Eng.",        ["civil"]),
+        ("Chemical Eng.",     ["chemical","che_"]),
+        ("Mathematics",       ["mathematics","math"]),
+        ("Physics",           ["physics"]),
+        ("Chemistry",         ["chemistry"]),
+        ("HSS",               ["hss","humanities"]),
+        ("Materials",         ["materials"]),
+        ("Biosciences",       ["bsbe","bioscience"]),
+        ("Other/General",     []),
+    ]
+
+    groups: Dict[str, List[Dict]] = defaultdict(list)
+    for n in nodes:
+        src = n.get("source", "").lower()
+        assigned = False
+        for gname, patterns in DEPT_PATTERNS[:-1]:
+            if any(p in src for p in patterns):
+                groups[gname].append(n)
+                assigned = True
+                break
+        if not assigned:
+            groups["Other/General"].append(n)
+
+    # Build sub-group nodes
+    result = []
+    for gname, gnodes in groups.items():
+        if not gnodes:
+            continue
+        if len(gnodes) == 1:
+            result.append(gnodes[0])
+            continue
+        group_node = {
+            "node_id": new_id(),
+            "title":   f"{topic} — {gname}",
+            "summary": f"{topic} content for {gname}. {len(gnodes)} pages.",
+            "text":    f"Sub-section covering {gname} in the context of {topic}.",
+            "nodes":   gnodes,
+        }
+        result.append(group_node)
+
+    return result
+
+
+def build_tree() -> Dict:
+    """Build the complete index tree."""
+
+    logger.info("🌲 Building index tree...")
+    logger.info("  Phase 1: Loading seed nodes...")
+    seed_nodes_by_topic = build_seed_nodes()
+    seed_titles = {n["title"] for nodes in seed_nodes_by_topic.values() for n in nodes}
+
+    logger.info("  Phase 2: Processing crawled files...")
+    crawled_nodes_by_topic = build_crawled_nodes(seed_titles)
+
+    logger.info("  Phase 3: Merging and building tree...")
+    root_nodes = []
+
+    # All topics in priority order
+    TOPIC_ORDER = [
+        "About IIT Jammu",
+        "Academic Programs",
+        "Admissions",
+        "Fee Structure",
+        "Scholarships & Financial Aid",
+        "Placements",
+        "Campus & Facilities",
+        "Departments",
+        "Faculty",
+        "Research",
+        "Research Labs & Centers",
+        "Contact & Administration",
+        "Events & Notices",
+    ]
+
+    for topic in TOPIC_ORDER:
+        seed_nodes    = seed_nodes_by_topic.get(topic, [])
+        crawled_nodes = crawled_nodes_by_topic.get(topic, [])
+
+        if not seed_nodes and not crawled_nodes:
+            continue
+
+        # Sub-group if too many crawled nodes
+        if len(crawled_nodes) > MAX_CHILDREN:
+            crawled_nodes = _sub_group(crawled_nodes, topic)
+
+        # Seeds first (authoritative), then crawled
+        all_children = seed_nodes + crawled_nodes
+
+        # Build summary from first few child titles
+        child_titles = [n["title"] for n in all_children[:4]]
+        summary = (
+            f"IIT Jammu {topic}. "
+            f"Covers: {', '.join(child_titles[:3])}. "
+            f"{len(all_children)} sub-sections."
         )
+
+        topic_node = {
+            "node_id": new_id(),
+            "title":   topic,
+            "summary": summary,
+            "text":    f"Category: {topic}. Contains {len(all_children)} pages of information.",
+            "nodes":   all_children,
+        }
         root_nodes.append(topic_node)
+        logger.info(f"  {topic:40s}: {len(seed_nodes)} seeds + {len(crawled_nodes)} crawled = {len(all_children)} total")
+
+    # Final node count (accurate)
+    total = count_nodes(root_nodes)
 
     tree = {
-        "doc_name":        "IIT Jammu Official Website",
+        "doc_name":        "IIT Jammu Official Website — Complete Knowledge Base",
         "doc_description": (
-            "Complete knowledge base for IIT Jammu (Indian Institute of Technology Jammu) — "
-            "programs, admissions, fees, faculty, research, campus, placements, scholarships."
+            "Complete knowledge base for IIT Jammu (Indian Institute of Technology Jammu, India). "
+            "Covers programs, admissions, fees, scholarships, faculty, research, campus, placements, "
+            "contacts, and all departments. Built from official website + curated seed data."
         ),
-        "source_url":   BASE_URL if "BASE_URL" in dir() else "https://www.iitjammu.ac.in",
+        "source_url":   BASE_URL,
         "last_updated": datetime.now().isoformat()[:10],
-        "total_nodes":  _counter[0],
+        "total_nodes":  total,
         "structure":    root_nodes,
     }
     return tree
 
 
-# Need Set import
-from typing import Set   # noqa: E402 (re-import at module level for clarity)
+# ══════════════════════════════════════════════════════════════════
+#  STEP 7 — Entry point
+# ══════════════════════════════════════════════════════════════════
 
-
-def run_indexer():
+def run_indexer(dry_run: bool = False, show_stats: bool = False):
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    mode = "Gemini (rate-limited)" if USE_GEMINI else "Offline TF-IDF (instant, no API)"
-    logger.info("🌲 Starting PageIndex tree builder …")
-    logger.info(f"   Raw dir : {RAW_DIR}")
-    logger.info(f"   Summary mode: {mode}")
-    if not USE_GEMINI:
-        logger.info("   💡 To enable Gemini summaries: set INDEX_USE_GEMINI_SUMMARIES=true in .env")
+    logger.info("🌲 IIT Jammu Index Builder")
+    logger.info(f"   Raw data  : {RAW_DIR}")
+    logger.info(f"   Output    : {INDEX_FILE}")
+
+    md_count = len([f for f in RAW_DIR.glob("*.md") if not f.name.startswith("_")])
+    logger.info(f"   MD files  : {md_count}")
 
     tree = build_tree()
 
-    INDEX_FILE.write_text(
-        json.dumps(tree, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    if show_stats:
+        logger.info("\n📊 Index Statistics:")
+        for section in tree["structure"]:
+            direct = len(section["nodes"])
+            deep   = count_nodes(section["nodes"])
+            logger.info(f"  {section['title']:40s}: {direct} direct children, {deep} total nodes")
+        logger.info(f"\n  TOTAL NODES: {tree['total_nodes']}")
+        return
 
-    logger.info(f"\n✅ Index built!")
-    logger.info(f"   Total nodes  : {tree['total_nodes']}")
-    logger.info(f"   Root sections: {len(tree['structure'])}")
-    logger.info(f"   Output       : {INDEX_FILE}")
+    if not dry_run:
+        INDEX_FILE.write_text(
+            json.dumps(tree, indent=2, ensure_ascii=False),
+            encoding="utf-8"
+        )
+        size_kb = INDEX_FILE.stat().st_size // 1024
+        logger.info(f"\n✅ Index written: {INDEX_FILE} ({size_kb} KB)")
+
+    logger.info(f"\n📊 Summary:")
+    logger.info(f"   Root sections : {len(tree['structure'])}")
+    logger.info(f"   Total nodes   : {tree['total_nodes']}")
+    logger.info(f"   Seed nodes    : {len(SEED_NODES)}")
+    for section in tree["structure"]:
+        logger.info(f"   {section['title']:40s}: {len(section['nodes'])} children")
+
     return tree
 
 
 if __name__ == "__main__":
-    run_indexer()
+    import argparse
+    p = argparse.ArgumentParser(description="IIT Jammu Index Builder")
+    p.add_argument("--dry-run",  action="store_true", help="Build but don't save")
+    p.add_argument("--stats",    action="store_true", help="Show stats only")
+    args = p.parse_args()
+    run_indexer(dry_run=args.dry_run, show_stats=args.stats)

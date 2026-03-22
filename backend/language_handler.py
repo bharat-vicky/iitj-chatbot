@@ -40,19 +40,44 @@ LANGUAGE_NAMES = {
 INDIAN_LANGUAGES = {"hi", "mr", "ne", "ks", "bho"}
 
 
+# Common romanized Hindi/Urdu words that langdetect misidentifies
+_HINDI_ROMANIZED = {
+    "hai", "hain", "kya", "kaise", "kitna", "kitni", "kitne",
+    "mein", "ka", "ki", "ke", "aur", "nahi", "nahin", "kab",
+    "kahan", "kyun", "kaun", "btao", "batao", "bataiye",
+    "wala", "wali", "iska", "uska", "yahan", "wahan",
+    "hota", "hoti", "hote", "chahiye", "liya", "liye",
+    "kon", "koun", "accha", "theek", "bilkul", "bahut",
+}
+
+def _is_romanized_hindi(text: str) -> bool:
+    """Detect romanized Hindi/Urdu (e.g. 'fees kitni hai')."""
+    import re
+    words = re.findall(r"\b\w+\b", text.lower())
+    matches = sum(1 for w in words if w in _HINDI_ROMANIZED)
+    return matches >= 2
+
+
 def detect_language(text: str) -> str:
     """
     Detect the language of input text.
     Returns ISO 639-1 language code (e.g., 'en', 'hi').
     Falls back to 'en' on failure.
     """
+    # Check for romanized Hindi FIRST (before langdetect misidentifies it)
+    if _is_romanized_hindi(text):
+        logger.debug(f"Detected romanized Hindi for: {text[:50]}")
+        return "hi"
+
     try:
         from langdetect import detect, LangDetectException
-        # langdetect can confuse short Indian-script text
-        # Minimum 15 chars for reliable detection
         if len(text.strip()) < 15:
             return "en"
         lang = detect(text)
+        # Sanity check: langdetect sometimes returns 'de'/'af' for romanized Hindi
+        # If it returns a rare language for short mixed text, trust romanized check instead
+        if lang not in {"en", "hi", "de", "fr", "es", "it", "pt", "th", "ar", "zh-cn", "ja", "ko"}:
+            return "en"
         logger.debug(f"Detected language: {lang} for text: {text[:50]}")
         return lang
     except ImportError:
